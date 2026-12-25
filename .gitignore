@@ -1,0 +1,14 @@
+target/
+data/
+.idea/
+.vscode/
+*.iml
+__pycache__/
+.env
+
+*.log
+*.mv.db
+*.trace.db
+.env.*
+application-local.properties
+application-local.yml
