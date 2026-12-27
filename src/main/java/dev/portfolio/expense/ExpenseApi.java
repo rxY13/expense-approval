@@ -81,7 +81,9 @@ class ExpenseApi {
     @PostMapping(path = "/expenses/{id}/actions/{action}", consumes = MediaType.APPLICATION_JSON_VALUE)
     ExpenseService.Expense apply(Authentication auth, @PathVariable long id, @PathVariable String action,
                                  @Valid @RequestBody Action body) {
-        return service.apply(id, actor(auth), ExpenseService.Operation.parse(action), body.version(), body.comment());
+        var operation = ExpenseService.Operation.parse(action);
+        ExpenseService.validateComment(operation, body.comment());
+        return service.apply(id, actor(auth), operation, body.version(), body.comment());
     }
 
     private static ExpenseService.Actor actor(Authentication auth) {

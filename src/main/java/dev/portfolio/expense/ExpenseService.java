@@ -48,7 +48,10 @@ class ExpenseService {
 
     private final JdbcTemplate db;
 
-    ExpenseService(JdbcTemplate db) {
+    private final java.time.Clock clock;
+
+    ExpenseService(JdbcTemplate db, java.time.Clock clock) {
+        this.clock = clock;
         this.db = db;
     }
 
@@ -57,22 +60,26 @@ class ExpenseService {
         if (actor.approver()) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only employees create expense requests");
         }
+        validateFields(amount, description);
+        var now = OffsetDateTime.now(clock);
         var keys = new GeneratedKeyHolder();
         db.update(conn -> {
             var stmt = conn.prepareStatement("""
-                INSERT INTO expense(owner_name, amount, description, status, version)
-                VALUES (?, ?, ?, 'DRAFT', 0)
+                INSERT INTO expense(owner_name, amount, description, status, version, updated_at)
+                VALUES (?, ?, ?, 'DRAFT', 0, ?)
                 """, new String[]{"id"});
             stmt.setString(1, actor.username());
             stmt.setBigDecimal(2, amount);
             stmt.setString(3, description.strip());
+            stmt.setObject(4, now);
             return stmt;
         }, keys);
         long id = keys.getKey().longValue();
-        insertAction(id, 0L, actor.username(), "CREATE", null, Status.DRAFT, null);
+        insertAction(id, 0L, actor.username(), "CREATE", null, Status.DRAFT, null, now);
         return find(id);
     }
 
+    @Transactional(readOnly = true)
     public List<Expense> list(Actor actor, int limit, long after, Status status) {
         // Only hardcoded SQL fragments are joined; all input values are bound parameters.
         var sql = new StringBuilder("SELECT * FROM expense WHERE id > ?");
@@ -93,6 +100,7 @@ class ExpenseService {
         return db.query(sql.toString(), ExpenseService::toExpense, args.toArray());
     }
 
+    @Transactional(readOnly = true)
     public Expense visibleExpense(long id, Actor actor) {
         var expense = find(id);
         boolean visible = actor.approver() ? expense.status() != Status.DRAFT
@@ -103,6 +111,7 @@ class ExpenseService {
         return expense;
     }
 
+    @Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
     public List<Event> history(long id, Actor actor) {
         visibleExpense(id, actor);
         return db.query("""
@@ -122,6 +131,7 @@ class ExpenseService {
         if (!allowed) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Your role cannot perform this action");
         }
+        validateComment(operation, comment);
         var before = visibleExpense(id, actor);
         if (actor.approver() && before.owner().equals(actor.username())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Cannot review your own expense");
@@ -132,21 +142,40 @@ class ExpenseService {
         if (before.status() != operation.from) {
             throw conflict("Action is not valid for the current status");
         }
-        if (operation == Operation.REJECT && (comment == null || comment.isBlank())) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Rejection requires a reason");
-        }
+        var now = OffsetDateTime.now(clock);
+        if (now.isBefore(before.updatedAt())) now = before.updatedAt();
         int changed = db.update("""
-            UPDATE expense SET status = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP
+            UPDATE expense SET status = ?, version = version + 1, updated_at = ?
             WHERE id = ? AND status = ? AND version = ?
               AND ((? AND owner_name <> ?) OR (NOT ? AND owner_name = ?))
-            """, operation.to.name(), id, operation.from.name(), version,
+            """, operation.to.name(), now, id, operation.from.name(), version,
             actor.approver(), actor.username(), actor.approver(), actor.username());
         if (changed != 1) {
             throw conflict("Version changed; reload before deciding again");
         }
         insertAction(id, version + 1, actor.username(), operation.name(), operation.from, operation.to,
-            comment == null || comment.isBlank() ? null : comment.strip());
+            comment == null || comment.isBlank() ? null : comment.strip(), now);
         return find(id);
+    }
+
+    static void validateComment(Operation operation, String comment) {
+        validateText(comment, 400, operation == Operation.REJECT);
+    }
+
+    static void validateFields(BigDecimal amount, String description) {
+        if (amount == null || amount.scale() > 2 || amount.scale() < 0 || amount.signum() <= 0
+                || amount.compareTo(new BigDecimal("9999999999.99")) > 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid amount");
+        }
+        validateText(description, 200, true);
+    }
+
+    private static void validateText(String text, int max, boolean required) {
+        if (required && (text == null || text.codePoints().allMatch(Character::isSpaceChar))
+                || text != null && (text.length() > max || text.codePoints().anyMatch(ch ->
+                    Character.isISOControl(ch) || Character.getType(ch) == Character.FORMAT))) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid text");
+        }
     }
 
     private Expense find(long id) {
@@ -156,11 +185,11 @@ class ExpenseService {
     }
 
     private void insertAction(long id, long version, String actor, String operation, Status from, Status to,
-                              String comment) {
+                              String comment, OffsetDateTime now) {
         db.update("""
-            INSERT INTO expense_action(expense_id, version, actor, operation, from_status, to_status, comment_text)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, id, version, actor, operation, from == null ? null : from.name(), to.name(), comment);
+            INSERT INTO expense_action(expense_id, version, actor, operation, from_status, to_status, comment_text, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, id, version, actor, operation, from == null ? null : from.name(), to.name(), comment, now);
     }
 
     private static Expense toExpense(ResultSet rs, int row) throws SQLException {

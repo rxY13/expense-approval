@@ -2,6 +2,9 @@ package dev.portfolio.expense;
 
 import jakarta.servlet.DispatcherType;
 import java.util.UUID;
+import java.nio.charset.StandardCharsets;
+import org.springframework.security.web.authentication.www.BasicAuthenticationFilter;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
@@ -22,13 +25,45 @@ class SecurityConfig {
                 .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                 .requestMatchers("/api/**").authenticated()
                 .anyRequest().denyAll())
+            .addFilterAfter((request, response, chain) -> {
+                var req = (jakarta.servlet.http.HttpServletRequest) request;
+                var auth = SecurityContextHolder.getContext().getAuthentication();
+                if (auth != null) {
+                    boolean issue = "GET".equals(req.getMethod()) && "/api/csrf".equals(req.getServletPath());
+                    var session = req.getSession(issue);
+                    if (session != null) {
+                        synchronized (session) {
+                            Object owner = session.getAttribute("csrfOwner");
+                            if (issue && owner == null) {
+                                req.changeSessionId();
+                                session.setAttribute("csrfOwner", auth.getName());
+                            } else if ((issue || "POST".equals(req.getMethod())) && !auth.getName().equals(owner)) {
+                                session.invalidate();
+                                ((jakarta.servlet.http.HttpServletResponse) response).sendError(403);
+                                return;
+                            }
+                        }
+                    } else if ("POST".equals(req.getMethod())) {
+                        ((jakarta.servlet.http.HttpServletResponse) response).sendError(403);
+                        return;
+                    }
+                }
+                chain.doFilter(request, response);
+            }, BasicAuthenticationFilter.class)
             .httpBasic(Customizer.withDefaults())
             .build();
     }
 
     @Bean
     PasswordEncoder passwordEncoder() {
-        return new BCryptPasswordEncoder();
+        return new BCryptPasswordEncoder() {
+            @Override
+            public boolean matches(CharSequence raw, String encoded) {
+                return raw != null && raw.length() <= 72
+                    && raw.toString().getBytes(StandardCharsets.UTF_8).length <= 72
+                    && super.matches(raw, encoded);
+            }
+        };
     }
 
     @Bean
@@ -39,12 +74,16 @@ class SecurityConfig {
         return new InMemoryUserDetailsManager(
             User.withUsername("alice").password(encoder.encode(password(env, "alice"))).roles("EMPLOYEE").build(),
             User.withUsername("bob").password(encoder.encode(password(env, "bob"))).roles("EMPLOYEE").build(),
+            User.withUsername("manager2").password(encoder.encode(password(env, "manager2"))).roles("APPROVER").build(),
             User.withUsername("manager").password(encoder.encode(password(env, "manager"))).roles("APPROVER").build());
     }
 
     private String password(Environment env, String user) {
         String supplied = env.getProperty("expense.demo." + user + "-password");
         if (supplied != null && !supplied.isBlank()) {
+            if (supplied.getBytes(StandardCharsets.UTF_8).length > 72) {
+                throw new IllegalArgumentException("Demo password exceeds bcrypt limit");
+            }
             return supplied;
         }
         String generated = UUID.randomUUID().toString();
