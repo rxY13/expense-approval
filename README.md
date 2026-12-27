@@ -4,7 +4,7 @@
 
 Java 17 · Spring Boot 3.5.16 · Spring Security · JDBC · H2
 
-**本次复验通过 13 项 H2 业务用例及 PostgreSQL 17.12 的普通业务、双进程并发与重启验证。** [业务复验报告](BUSINESS_REGRESSION.md) 列出实际范围和命令。[首轮完整 H2 记录](TEST_REPORT.md) 共 21 项，分属不同轮次。
+**Windows 本地复验通过全部 28 项 H2 测试和重启演示。** 新增用例覆盖审批人自审、CSRF 会话归属、金额和文本边界、审计一致性、撤回与审批竞争、重新提交后的旧版本冲突以及并发幂等重试。此前的 [13 项业务复验](BUSINESS_REGRESSION.md) 和 [首轮 21 项测试](TEST_REPORT.md) 保留为历史记录。
 
 这是一个 AI 协作的实习练习项目，使用虚构账号和数据。应用仅监听本机。v2 是作品版本，Maven 构建版本仍为 `0.1.0`。
 
@@ -23,7 +23,7 @@ python -X utf8 demo.py
 
 Windows 若只有 Python 启动器，用 `py -3` 代替 `python`。Linux 可用 `python3`。
 
-1. Maven 启动实际 HTTP 服务，运行 H2 集成测试。检查 `Tests run: 21, Failures: 0, Errors: 0, Skipped: 0` 和 `BUILD SUCCESS`。
+1. Maven 启动实际 HTTP 服务，运行 H2 集成测试。检查 `Tests run: 28, Failures: 0, Errors: 0, Skipped: 0` 和 `BUILD SUCCESS`。
 2. 演示创建草稿、提交、批准，检查旧版本请求返回 409，再重启进程读取审批结果和三条历史。演示退出后清理临时文件。
 
 **想保留自己的演示数据**，构建后在当前目录运行下面一行。启动终端会输出临时密码。按 Ctrl+C 停止，再从同一目录启动，使用新密码登录。H2 文件保存在 `./data/`，默认服务地址为 `http://127.0.0.1:8081`。[按示例写入并读回交通费](API.md)。
@@ -67,7 +67,9 @@ WHERE id = ? AND status = ? AND version = ?
 
 ## PostgreSQL 验证状态
 
-首轮修复版在真实本地 PostgreSQL 17.12 上验证了创建、提交、批准、驳回和冲突处理。两个进程争用同一版本时只有一次决定生效。应用及数据库重启后，3 张单据和 9 条历史仍一致。此次复用了[原有辅助函数](postgres_demo.py)，步骤见[业务复验报告](BUSINESS_REGRESSION.md)。
+Windows 本地使用 JDK 21 和 PostgreSQL 17.12，按 [API 指南](API.md) 运行 `python -X utf8 -m scripts.pg_business`。两个 JVM 并行启动，在 READ COMMITTED、REPEATABLE READ 和 SERIALIZABLE 下分别测试同版本的批准与驳回。每轮均观察到两个 UPDATE 同时等待，放锁后返回一次 200 和一次 409，历史仅追加一条。单独保持行锁至超时时返回 503。
+
+两条分页查询均使用预期索引。应用和数据库重启后，3 张单据和 9 条历史的 SQL 与 HTTP 快照均与重启前一致。撤回、修改和幂等重试由 H2 集成测试覆盖。
 
 ## 阅读顺序
 
@@ -77,7 +79,7 @@ WHERE id = ? AND status = ? AND version = ?
 | [JsonConfig.java](src/main/java/dev/portfolio/expense/JsonConfig.java) | JSON 版本与文本字段的类型规则 |
 | [SecurityConfig.java](src/main/java/dev/portfolio/expense/SecurityConfig.java) | 临时账号、本机绑定与写请求防护 |
 | [ExpenseService.java](src/main/java/dev/portfolio/expense/ExpenseService.java) | 权限、状态流转、条件更新与事务 |
-| [schema.sql](src/main/resources/schema.sql) | 两张表、金额约束和联合主键 |
+| [schema.sql](src/main/resources/schema.sql) | 单据、审计、幂等请求三张表及分页索引 |
 | [ExpenseApiTest.java](src/test/java/dev/portfolio/expense/ExpenseApiTest.java) | H2 的 HTTP 与事务测试 |
 | [postgres_demo.py](postgres_demo.py) | PostgreSQL 双进程演示及复验共用的辅助函数 |
 
