@@ -256,6 +256,62 @@ class ExpenseApiTest {
         }
     }
 
+    @Test
+    void oldDecisionCannotSurviveWithdrawalRevisionAndResubmission() throws Exception {
+        var alice = client("alice");
+        var manager = client("manager");
+        long id = create(alice);
+        action(alice, id, "submit", 0);
+        long stale = manager.get(expense(id)).body().get("version").asLong();
+        assertThat(action(manager, id, "withdraw", 1).status()).isEqualTo(403);
+        assertThat(action(alice, id, "withdraw", 1).status()).isEqualTo(200);
+        var path = expense(id) + "/actions/revise";
+        var revision = Map.of("amount", "77.80", "description", "Revised", "version", 2);
+        assertThat(client("bob").post(path, revision).status()).isEqualTo(404);
+        assertThat(alice.post(path, revision).status()).isEqualTo(200);
+        assertThat(action(alice, id, "submit", 3).status()).isEqualTo(200);
+        var before = snapshot(alice, id);
+        assertThat(before.expense().get("version").asLong()).isEqualTo(4);
+        assertThat(before.expense().get("amount").decimalValue()).isEqualByComparingTo("77.80");
+        assertThat(action(manager, id, "approve", stale).status()).isEqualTo(409);
+        assertThat(snapshot(alice, id)).isEqualTo(before);
+        assertThat(manager.post(expense(id) + "/actions/reject",
+            Map.of("version", 4, "comment", "wrong")).status()).isEqualTo(200);
+        assertThat(alice.post(path, Map.of("version", 5, "amount", 2, "description", "Fixed"))
+            .body().get("status").asText()).isEqualTo("DRAFT");
+    }
+
+    @Test
+    void withdrawalAndApprovalContendOnSameVersion() throws Exception {
+        var alice = client("alice");
+        var manager = client("manager");
+        long id = create(alice);
+        action(alice, id, "submit", 0);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var futures = transactions.execute(tx -> {
+                db.queryForObject("SELECT version FROM expense WHERE id=? FOR UPDATE", Long.class, id);
+                var withdraw = pool.submit(() -> action(alice, id, "withdraw", 1));
+                var approve = pool.submit(() -> action(manager, id, "approve", 1));
+                await().pollInSameThread().atMost(4, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(db.queryForObject("""
+                        SELECT COUNT(*) FROM INFORMATION_SCHEMA.SESSIONS WHERE BLOCKER_ID = SESSION_ID()
+                        AND UPPER(TRIM(EXECUTING_STATEMENT)) LIKE 'UPDATE EXPENSE %'
+                        """, Integer.class)).isEqualTo(2));
+                return List.of(withdraw, approve);
+            });
+            var first = futures.get(0).get(8, TimeUnit.SECONDS);
+            var second = futures.get(1).get(8, TimeUnit.SECONDS);
+            assertThat(List.of(first.status(), second.status())).containsExactlyInAnyOrder(200, 409);
+            var state = snapshot(alice, id);
+            assertThat(state.history().size()).isEqualTo(3);
+            assertThat(state.history().get(2).get("operation").asText())
+                .isEqualTo(first.status() == 200 ? "WITHDRAW" : "APPROVE");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private Map<String, Object> rowCounts() {
         return db.queryForMap("""
             SELECT (SELECT COUNT(*) FROM expense) AS expenses,

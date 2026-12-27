@@ -20,6 +20,8 @@ class ExpenseService {
 
     enum Operation {
         SUBMIT(Status.DRAFT, Status.SUBMITTED),
+        WITHDRAW(Status.SUBMITTED, Status.DRAFT),
+        REVISE(Status.DRAFT, Status.DRAFT),
         APPROVE(Status.SUBMITTED, Status.APPROVED),
         REJECT(Status.SUBMITTED, Status.REJECTED);
 
@@ -127,7 +129,19 @@ class ExpenseService {
 
     @Transactional(timeout = 5)
     public Expense apply(long id, Actor actor, Operation operation, long version, String comment) {
-        boolean allowed = operation == Operation.SUBMIT ? !actor.approver() : actor.approver();
+        return change(id, actor, operation, version, comment, null, null);
+    }
+
+    @Transactional(timeout = 5)
+    public Expense revise(long id, Actor actor, long version, BigDecimal amount, String description) {
+        validateFields(amount, description);
+        return change(id, actor, Operation.REVISE, version, null, amount, description.strip());
+    }
+
+    private Expense change(long id, Actor actor, Operation operation, long version, String comment,
+                           BigDecimal amount, String description) {
+        boolean decision = operation == Operation.APPROVE || operation == Operation.REJECT;
+        boolean allowed = decision == actor.approver();
         if (!allowed) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Your role cannot perform this action");
         }
@@ -139,21 +153,27 @@ class ExpenseService {
         if (before.version() != version) {
             throw conflict("Version changed; reload before deciding again");
         }
-        if (before.status() != operation.from) {
+        if (operation == Operation.REVISE && amount == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Revision requires new fields");
+        }
+        boolean reviseRejected = operation == Operation.REVISE && before.status() == Status.REJECTED;
+        if (!reviseRejected && before.status() != operation.from) {
             throw conflict("Action is not valid for the current status");
         }
         var now = OffsetDateTime.now(clock);
         if (now.isBefore(before.updatedAt())) now = before.updatedAt();
         int changed = db.update("""
-            UPDATE expense SET status = ?, version = version + 1, updated_at = ?
+            UPDATE expense SET status = ?, version = version + 1, updated_at = ?,
+                amount = ?, description = ?
             WHERE id = ? AND status = ? AND version = ?
               AND ((? AND owner_name <> ?) OR (NOT ? AND owner_name = ?))
-            """, operation.to.name(), now, id, operation.from.name(), version,
+            """, operation.to.name(), now, amount == null ? before.amount() : amount,
+            description == null ? before.description() : description, id, before.status().name(), version,
             actor.approver(), actor.username(), actor.approver(), actor.username());
         if (changed != 1) {
             throw conflict("Version changed; reload before deciding again");
         }
-        insertAction(id, version + 1, actor.username(), operation.name(), operation.from, operation.to,
+        insertAction(id, version + 1, actor.username(), operation.name(), before.status(), operation.to,
             comment == null || comment.isBlank() ? null : comment.strip(), now);
         return find(id);
     }

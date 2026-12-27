@@ -37,6 +37,8 @@ class ExpenseApi {
         @NotBlank @Size(max = 200) @Pattern(regexp = NO_NUL) String description) {}
     record Action(@NotNull @Min(0) Long version,
                   @Size(max = 400) @Pattern(regexp = NO_NUL) String comment) {}
+    record Revision(@NotNull @Min(0) Long version, @NotNull BigDecimal amount,
+                    @NotBlank @Size(max = 200) String description) {}
     record CsrfResponse(String headerName, String token) {}
     record Page(List<ExpenseService.Expense> items, Long nextAfter) {}
 
@@ -84,6 +86,11 @@ class ExpenseApi {
         var operation = ExpenseService.Operation.parse(action);
         ExpenseService.validateComment(operation, body.comment());
         return service.apply(id, actor(auth), operation, body.version(), body.comment());
+    }
+
+    @PostMapping(path = "/expenses/{id}/actions/revise", consumes = MediaType.APPLICATION_JSON_VALUE)
+    ExpenseService.Expense revise(Authentication auth, @PathVariable long id, @Valid @RequestBody Revision body) {
+        return service.revise(id, actor(auth), body.version(), body.amount(), body.description());
     }
 
     private static ExpenseService.Actor actor(Authentication auth) {
