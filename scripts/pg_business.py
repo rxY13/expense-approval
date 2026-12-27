@@ -16,7 +16,7 @@ def run(*command, **kwargs):
 def database(folder, port):
     data = str(folder / "db")
     run("pg_ctl", "-D", data, "-l", str(folder / "pg.log"), "-w", "-t", "20",
-        "-o", f"-h 127.0.0.1 -p {port} -k {folder} -c jit=off", "start")
+        "-o", f"-h 127.0.0.1 -p {port} -c unix_socket_directories='' -c jit=off", "start")
     try:
         yield
     finally:
@@ -28,13 +28,15 @@ def create_cluster(folder):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     admin = secrets.token_urlsafe(24)
-    with tempfile.NamedTemporaryFile(mode="w", dir=folder) as f:
+    with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as f:
         f.write(admin + "\n")
-        f.flush()
+    try:
         run("initdb", "-D", str(folder / "db"), "-U", "local_owner", "--no-locale",
             "-E", "UTF8", "--auth=scram-sha-256", "--pwfile=" + f.name)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
     os.environ.update(PGHOST="127.0.0.1", PGHOSTADDR="127.0.0.1", PGPORT=str(port),
-                      PGDATABASE="expenses", PGUSER="expense_test", PGCONNECT_TIMEOUT="5",
+                      PGDATABASE="expenses", PGUSER="expense_test", PGCONNECT_TIMEOUT="5", PGCLIENTENCODING="UTF8",
                       PGPASSWORD=secrets.token_urlsafe(24))
     admin_env = dict(os.environ, PGUSER="local_owner", PGDATABASE="postgres",
                      NEW_APP_PASSWORD=os.environ["PGPASSWORD"], PGPASSWORD=admin)
@@ -45,7 +47,7 @@ def exercise(a, b, passwords):
     emp = Client(a, "alice", passwords["alice"])
     reader = Client(b, "alice", passwords["alice"])
     first = Client(a, "manager", passwords["manager"])
-    second = Client(b, "manager", passwords["manager"])
+    second = Client(b, "manager2", passwords["manager2"])
     stored = {}
     for mode, amount, description in [("approve", "32.50", "市内交通"),
                                       ("reject", "8.20", "公交车票"),
@@ -90,7 +92,8 @@ def exercise(a, b, passwords):
         check(len(events)==3 and events[:2]==before[1], "exactly one new audit")
         last = events[-1]
         check((last["operation"], last["from_status"], last["to_status"],last["version"],
-               last["comment_text"],last["actor"]) == (decision.upper(),"SUBMITTED",state,2,comment,"manager"),
+               last["comment_text"],last["actor"]) == (decision.upper(),"SUBMITTED",state,2,comment,
+                   "manager" if mode == "race" and decision == "approve" else "manager2"),
               "audit winner")
         detail, history = reader.request(path), reader.request(path+"/history")
         check(emp.request(path)==detail==response, "details differ")

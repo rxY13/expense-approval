@@ -1,5 +1,6 @@
 """Run two packaged API processes against one disposable schema on local PostgreSQL."""
 import json
+import sys
 import os
 import re
 import secrets
@@ -23,7 +24,7 @@ def check(condition, message):
 
 
 def sql(query):
-    return subprocess.check_output([*PSQL, "-c", query], text=True, timeout=6).strip()
+    return subprocess.check_output([*PSQL, "-c", query], encoding="utf-8", timeout=6).strip()
 
 
 def snapshot(expense_id):
@@ -52,8 +53,16 @@ def lock_submitted_row(expense_id):
                   "Could not lock the submitted expense at version 1")
             yield
         finally:
-            lock.communicate("ROLLBACK;\n", timeout=4)
-            check(lock.returncode == 0, "Locking session failed")
+            failed = sys.exc_info()[0] is not None
+            try:
+                lock.communicate("ROLLBACK;\n", timeout=4)
+                if not failed:
+                    check(lock.returncode == 0, "Locking session failed")
+            except (OSError, subprocess.TimeoutExpired):
+                lock.kill()
+                lock.wait(timeout=4)
+                if not failed:
+                    raise
 
 
 def wait_for_both_updates():
@@ -78,7 +87,7 @@ def verify(first, second, passwords):
     alice = Client(first, "alice", passwords["alice"])
     reader = Client(second, "alice", passwords["alice"])
     manager_a = Client(first, "manager", passwords["manager"])
-    manager_b = Client(second, "manager", passwords["manager"])
+    manager_b = Client(second, "manager2", passwords["manager2"])
     item = alice.request("/expenses", {"amount": "12.34", "description": "Train ticket"}, expected=201)
     expense_id = int(item["id"])
     path = f"/expenses/{expense_id}"
@@ -110,7 +119,7 @@ def verify(first, second, passwords):
     check(len(events) == 3 and events[:2] == before[1], "Expected exactly one appended audit row")
     event = events[-1]
     check((event["version"], event["actor"], event["operation"], event["from_status"],
-           event["to_status"], event["comment_text"]) == (2, "manager", operation, "SUBMITTED", status, comment),
+           event["to_status"], event["comment_text"]) == (2, "manager" if a[0] == 200 else "manager2", operation, "SUBMITTED", status, comment),
           "The audit row does not match the successful request")
     check(alice.request(path) == reader.request(path) == json.loads(winner[1]), "Inconsistent API state")
     history = alice.request(path + "/history")
@@ -126,7 +135,7 @@ def main():
     database = os.environ["PGDATABASE"]
     port = int(os.getenv("PGPORT", "5432"))
     check(re.fullmatch(r"[A-Za-z0-9_]+", database) and 1 <= port <= 65535, "Invalid database name or port")
-    os.environ.update(PGHOST="127.0.0.1", PGHOSTADDR="127.0.0.1", PGPORT=str(port), PGCONNECT_TIMEOUT="4")
+    os.environ.update(PGHOST="127.0.0.1", PGHOSTADDR="127.0.0.1", PGPORT=str(port), PGCONNECT_TIMEOUT="4", PGCLIENTENCODING="UTF8")
     credentials = {"SPRING_DATASOURCE_USERNAME": os.environ["PGUSER"],
                    "SPRING_DATASOURCE_PASSWORD": os.environ["PGPASSWORD"]}
     url = f"jdbc:postgresql://127.0.0.1:{port}/{database}?currentSchema={SCHEMA}&ApplicationName={SCHEMA}"
@@ -140,7 +149,7 @@ def main():
                  launch(folder, passwords, "b", jdbc_url=url + "_b", db_env=credentials) as b:
                 verify(a, b, passwords)
     finally:
-        sql(f"DROP TABLE IF EXISTS {SCHEMA}.expense_action, {SCHEMA}.expense; DROP SCHEMA {SCHEMA}")
+        sql(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
 
 
 if __name__ == "__main__":

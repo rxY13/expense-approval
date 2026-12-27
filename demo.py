@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler, Request
 
 JAR = Path(__file__).resolve().parent / "target" / "expense-approval-0.1.0.jar"
-USERS = ("alice", "bob", "manager")
+USERS = ("alice", "bob", "manager", "manager2")
 
 
 class Client:
@@ -91,7 +91,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="expense-demo-") as tmp:
         workdir = Path(tmp)
         with launch(workdir, passwords, "first-start") as port:
-            alice, bob, manager = [Client(port, u, passwords[u]) for u in USERS]
+            alice, bob, manager = [Client(port, u, passwords[u]) for u in USERS[:3]]
             new = alice.request("/expenses", {"description": "示例：交通费", "amount": "32.50"}, expected=201)
             path = f'/expenses/{new["id"]}'
             bob.request(path, expected=404)
