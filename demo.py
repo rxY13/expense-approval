@@ -50,7 +50,7 @@ class Client:
 
 
 @contextmanager
-def launch(workdir, passwords, label, *, jdbc_url="jdbc:h2:file:./data/expenses", db_env=None):
+def launch(workdir, passwords, label, *, jdbc_url="jdbc:h2:file:./data/expenses;WRITE_DELAY=0", db_env=None):
     env = os.environ.copy()
     env.update(db_env or {})
     for user, password in passwords.items():
