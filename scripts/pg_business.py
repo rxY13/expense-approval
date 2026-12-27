@@ -5,7 +5,7 @@ from pathlib import Path
 import json, os, secrets, socket, subprocess, tempfile
 
 from demo import Client, JAR, USERS, launch
-from postgres_demo import SCHEMA, check, sql, snapshot, lock_submitted_row, wait_for_both_updates
+from postgres_demo import launch_pair, SCHEMA, check, sql, snapshot, lock_submitted_row, wait_for_both_updates
 
 
 def run(*command, **kwargs):
@@ -119,8 +119,7 @@ def main():
                 "CREATE DATABASE expenses OWNER expense_test;\n")
             print("PostgreSQL",sql("SHOW server_version"))
             sql(f"CREATE SCHEMA {SCHEMA}")
-            with launch(folder,passwords,"a",jdbc_url=url+"_a",db_env=db_env) as a, \
-                 launch(folder,passwords,"b",jdbc_url=url+"_b",db_env=db_env) as b:
+            with launch_pair(folder, passwords, url, db_env) as (a, b):
                 stored = exercise(a,b,passwords)
         print("Both JVMs stopped; PostgreSQL stopped.")
         with database(folder, port):

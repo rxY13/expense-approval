@@ -15,6 +15,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -37,6 +38,7 @@ import org.springframework.transaction.support.TransactionTemplate;
     "spring.datasource.url=jdbc:h2:mem:expense-tests;DB_CLOSE_DELAY=-1",
     "expense.demo.alice-password=alice-test-only",
     "expense.demo.bob-password=bob-test-only",
+    "expense.demo.manager2-password=manager2-test-only",
     "expense.demo.manager-password=manager-test-only"
 })
 class ExpenseApiTest {
@@ -159,17 +161,98 @@ class ExpenseApiTest {
     }
 
     @Test
-    void failedInitialAuditRollsBackTheDraft() {
+    void failedInitialAuditRollsBackTheDraft() throws Exception {
         var before = rowCounts();
         long last = db.queryForObject("SELECT COALESCE(MAX(id), 0) FROM expense", Long.class);
         db.execute("ALTER TABLE expense_action ADD CONSTRAINT fail_new_audit CHECK (expense_id <= "
             + last + " OR operation <> 'CREATE')");
         try {
+            assertSanitized(client("alice").post("/expenses", sample()));
             assertThatThrownBy(() -> service.create(new ExpenseService.Actor("alice", false),
                 new BigDecimal("3.50"), "Taxi")).isInstanceOf(DataIntegrityViolationException.class);
             assertThat(rowCounts()).isEqualTo(before);
         } finally {
             db.execute("ALTER TABLE expense_action DROP CONSTRAINT fail_new_audit");
+        }
+    }
+
+    private void assertSanitized(Exchange result) {
+        assertThat(result.status()).isEqualTo(500);
+        assertThat(result.body().path("detail").asText()).isEqualTo("Database operation failed");
+        assertThat(result.response().body()).doesNotContain("INSERT", "expense_action", "Exception", "trace");
+    }
+
+    @Test
+    void approverCannotDecideOwnSubmissionEvenAfterRoleChange() throws Exception {
+        var employee = client("alice");
+        long id = create(employee);
+        action(employee, id, "submit", 0);
+        var before = submittedSnapshot(employee, id);
+        var original = accounts.loadUserByUsername("alice");
+        try {
+            accounts.updateUser(User.withUserDetails(original).roles("APPROVER").build());
+            var reviewer = client("alice");
+            assertThat(action(reviewer, id, "approve", 1).status()).isEqualTo(403);
+            assertThat(reviewer.post(expense(id) + "/actions/reject",
+                Map.of("version", 1, "comment", "no")).status()).isEqualTo(403);
+            assertThat(snapshot(reviewer, id)).isEqualTo(before);
+        } finally {
+            accounts.updateUser(original);
+        }
+        assertThat(action(client("manager2"), id, "approve", 1).status()).isEqualTo(200);
+    }
+
+    @Test
+    void csrfSessionCannotChangePrincipal() throws Exception {
+        var alice = client("alice");
+        long id = create(alice);
+        action(alice, id, "submit", 0);
+        var before = submittedSnapshot(alice, id);
+        alice.authorization = new Client("manager").authorization;
+        assertThat(action(alice, id, "approve", 1).status()).isEqualTo(403);
+        assertThat(snapshot(client("alice"), id)).isEqualTo(before);
+    }
+
+    @Test
+    void rejectAmbiguousDecimalsAndInvisibleText() throws Exception {
+        var alice = client("alice");
+        var before = rowCounts();
+        for (String amount : List.of("1e2", "1.5e1", "1e-2", "+12.34", "01.23", " 12.34 ")) {
+            assertThat(alice.post("/expenses", Map.of("amount", amount, "description", "Taxi")).status()).isEqualTo(400);
+        }
+        assertThat(alice.postJson("/expenses", "{\"amount\":1e2,\"description\":\"Taxi\"}").status()).isEqualTo(400);
+        assertThatThrownBy(() -> service.create(new ExpenseService.Actor("alice", false),
+            new BigDecimal("12.349"), "Taxi")).isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+        var manager = client("manager");
+        for (String text : List.of("\u00a0", "\u200b", "\ufeff", "a\u001b", "a\u0007", " ")) {
+            assertThat(alice.post("/expenses", Map.of("amount", 1, "description", text)).status()).isEqualTo(400);
+            assertThat(manager.post("/expenses/999999/actions/reject",
+                Map.of("version", 0, "comment", text)).status()).isEqualTo(400);
+        }
+        assertThat(rowCounts()).isEqualTo(before);
+    }
+
+    @Test
+    void auditTimesAndDatabaseChecks() throws Exception {
+        var alice = client("alice");
+        long id = create(alice);
+        var previous = java.time.Instant.MIN;
+        for (int version = 0; version <= 2; version++) {
+            if (version == 1) action(alice, id, "submit", 0);
+            if (version == 2) action(client("manager"), id, "approve", 1);
+            var state = snapshot(alice, id);
+            var time = state.expense().get("updatedAt").asText();
+            assertThat(state.history().get(version).get("createdAt").asText()).isEqualTo(time);
+            var current = java.time.OffsetDateTime.parse(time).toInstant();
+            assertThat(current).isAfterOrEqualTo(previous);
+            previous = current;
+        }
+        for (String from : List.of("DRAFT", "SUBMITTED")) {
+            assertThatThrownBy(() -> db.update("""
+                INSERT INTO expense_action(expense_id,version,actor,operation,from_status,to_status,comment_text)
+                VALUES (?,3,'manager','REJECT',?,'REJECTED',?)
+                """, id, from, from.equals("DRAFT") ? "reason" : " "))
+                .isInstanceOf(DataIntegrityViolationException.class);
         }
     }
 
@@ -278,7 +361,7 @@ class ExpenseApiTest {
     void competingApprovalAndRejectionOnlyProduceOneDecision() throws Exception {
         var alice = client("alice");
         var approverOne = client("manager");
-        var approverTwo = client("manager");
+        var approverTwo = client("manager2");
         long id = create(alice);
         assertThat(action(alice, id, "submit", 0).status()).isEqualTo(200);
         var before = submittedSnapshot(alice, id);
@@ -324,7 +407,7 @@ class ExpenseApiTest {
         assertThat(after.history().get(1)).isEqualTo(before.history().get(1));
         var event = after.history().get(2);
         assertThat(event.get("version").asLong()).isEqualTo(2);
-        assertThat(event.get("actor").asText()).isEqualTo("manager");
+        assertThat(event.get("actor").asText()).isEqualTo(approved ? "manager" : "manager2");
         assertThat(event.get("operation").asText()).isEqualTo(approved ? "APPROVE" : "REJECT");
         assertThat(event.get("fromStatus").asText()).isEqualTo("SUBMITTED");
         assertThat(event.get("toStatus").asText()).isEqualTo(finalStatus);
@@ -342,6 +425,7 @@ class ExpenseApiTest {
         db.execute("ALTER TABLE expense_action ADD CONSTRAINT test_audit_failure CHECK (expense_id <> "
             + id + " OR operation <> 'APPROVE')");
         try {
+            assertSanitized(action(client("manager"), id, "approve", 1));
             assertThatThrownBy(() -> service.apply(id, new ExpenseService.Actor("manager", true),
                 ExpenseService.Operation.APPROVE, 1, null)).isInstanceOf(DataIntegrityViolationException.class);
             assertThat(snapshot(alice, id)).isEqualTo(before);
@@ -438,7 +522,7 @@ class ExpenseApiTest {
     record Exchange(int status, JsonNode body, HttpResponse<String> response) {}
 
     private class Client {
-        private final String authorization;
+        private String authorization;
         private final HttpClient http = HttpClient.newBuilder().cookieHandler(new CookieManager())
             .connectTimeout(Duration.ofSeconds(5)).build();
         private String csrfHeader;

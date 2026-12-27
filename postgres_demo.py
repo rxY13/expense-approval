@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
 from demo import Client, JAR, USERS, launch
@@ -83,6 +83,18 @@ def wait_for_both_updates():
     raise RuntimeError("Two concurrent blocked UPDATEs were not observed")
 
 
+@contextmanager
+def launch_pair(folder, passwords, url, credentials):
+    with ExitStack() as left, ExitStack() as right:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(left.enter_context, launch(folder, passwords, "a", jdbc_url=url + "_a",
+                                                           db_env=credentials))
+            second = pool.submit(right.enter_context, launch(folder, passwords, "b", jdbc_url=url + "_b",
+                                                             db_env=credentials))
+            ports = first.result(timeout=55), second.result(timeout=55)
+        yield ports
+
+
 def verify(first, second, passwords):
     alice = Client(first, "alice", passwords["alice"])
     reader = Client(second, "alice", passwords["alice"])
@@ -145,9 +157,11 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="expense-pg-") as tmp:
             folder = Path(tmp)
-            with launch(folder, passwords, "a", jdbc_url=url + "_a", db_env=credentials) as a, \
-                 launch(folder, passwords, "b", jdbc_url=url + "_b", db_env=credentials) as b:
-                verify(a, b, passwords)
+            for isolation in ("READ_COMMITTED", "REPEATABLE_READ", "SERIALIZABLE"):
+                print("Isolation:", isolation)
+                credentials["SPRING_DATASOURCE_HIKARI_TRANSACTIONISOLATION"] = "TRANSACTION_" + isolation
+                with launch_pair(folder, passwords, url, credentials) as (a, b):
+                    verify(a, b, passwords)
     finally:
         sql(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
 

@@ -15,7 +15,8 @@ class SchemaSetup implements InitializingBean {
 
     SchemaSetup(DataSource source, TransactionTemplate tx) {
         this.source = source;
-        this.tx = tx;
+        this.tx = new TransactionTemplate(tx.getTransactionManager());
+        this.tx.setIsolationLevel(TransactionTemplate.ISOLATION_READ_COMMITTED);
     }
 
     @Override
