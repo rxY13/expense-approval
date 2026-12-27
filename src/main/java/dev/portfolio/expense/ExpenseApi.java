@@ -22,6 +22,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
@@ -44,7 +45,10 @@ class ExpenseApi {
 
     private final ExpenseService service;
 
-    ExpenseApi(ExpenseService service) {
+    private final ExpenseRequests requests;
+
+    ExpenseApi(ExpenseService service, ExpenseRequests requests) {
+        this.requests = requests;
         this.service = service;
     }
 
@@ -65,8 +69,11 @@ class ExpenseApi {
     }
 
     @PostMapping(path = "/expenses", consumes = MediaType.APPLICATION_JSON_VALUE)
-    ResponseEntity<ExpenseService.Expense> create(Authentication auth, @Valid @RequestBody CreateExpense body) {
-        var expense = service.create(actor(auth), body.amount(), body.description());
+    ResponseEntity<ExpenseService.Expense> create(Authentication auth, @Valid @RequestBody CreateExpense body,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+        var actor = actor(auth);
+        var expense = requests.run(actor, key, "CREATE", 0, body,
+            () -> service.create(actor, body.amount(), body.description()));
         return ResponseEntity.created(URI.create("/api/expenses/" + expense.id())).body(expense);
     }
 
@@ -82,15 +89,21 @@ class ExpenseApi {
 
     @PostMapping(path = "/expenses/{id}/actions/{action}", consumes = MediaType.APPLICATION_JSON_VALUE)
     ExpenseService.Expense apply(Authentication auth, @PathVariable long id, @PathVariable String action,
-                                 @Valid @RequestBody Action body) {
+                                 @Valid @RequestBody Action body,
+                                 @RequestHeader(value = "Idempotency-Key", required = false) String key) {
         var operation = ExpenseService.Operation.parse(action);
         ExpenseService.validateComment(operation, body.comment());
-        return service.apply(id, actor(auth), operation, body.version(), body.comment());
+        var actor = actor(auth);
+        return requests.run(actor, key, operation.name(), id, body,
+            () -> service.apply(id, actor, operation, body.version(), body.comment()));
     }
 
     @PostMapping(path = "/expenses/{id}/actions/revise", consumes = MediaType.APPLICATION_JSON_VALUE)
-    ExpenseService.Expense revise(Authentication auth, @PathVariable long id, @Valid @RequestBody Revision body) {
-        return service.revise(id, actor(auth), body.version(), body.amount(), body.description());
+    ExpenseService.Expense revise(Authentication auth, @PathVariable long id, @Valid @RequestBody Revision body,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+        var actor = actor(auth);
+        return requests.run(actor, key, "REVISE", id, body,
+            () -> service.revise(id, actor, body.version(), body.amount(), body.description()));
     }
 
     private static ExpenseService.Actor actor(Authentication auth) {

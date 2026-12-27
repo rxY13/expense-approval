@@ -312,6 +312,39 @@ class ExpenseApiTest {
         }
     }
 
+    @Test
+    void simultaneousRetriesReturnOneOriginalResponse() throws Exception {
+        var first = client("alice");
+        var second = client("alice");
+        first.extraHeaders = second.extraHeaders = Map.of("Idempotency-Key", "fare.1");
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var gate = new java.util.concurrent.CyclicBarrier(2);
+            var responses = List.of(first, second).stream().map(user -> pool.submit(() -> {
+                gate.await(5, TimeUnit.SECONDS);
+                return user.post("/expenses", sample());
+            })).toList();
+            var initial = responses.get(0).get(10, TimeUnit.SECONDS);
+            var replay = responses.get(1).get(10, TimeUnit.SECONDS);
+            assertThat(initial.status()).isEqualTo(201);
+            assertThat(replay.status()).isEqualTo(201);
+            assertThat(replay.body()).isEqualTo(initial.body());
+            long id = initial.body().get("id").asLong();
+            assertThat(action(first, id, "submit", 0).status()).isEqualTo(409);
+            second.extraHeaders = Map.of("Idempotency-Key", "submit.1");
+            assertThat(action(second, id, "submit", 0).status()).isEqualTo(200);
+            assertThat(action(second, id, "submit", 0).status()).isEqualTo(200);
+            assertThat(first.post("/expenses", sample()).body()).isEqualTo(initial.body());
+            assertThat(snapshot(first, id).history().size()).isEqualTo(2);
+            assertThat(first.post("/expenses", Map.of("amount", 7, "description", "Other")).status()).isEqualTo(409);
+            var bob = client("bob");
+            bob.extraHeaders = first.extraHeaders;
+            assertThat(bob.post("/expenses", sample()).status()).isEqualTo(201);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private Map<String, Object> rowCounts() {
         return db.queryForMap("""
             SELECT (SELECT COUNT(*) FROM expense) AS expenses,

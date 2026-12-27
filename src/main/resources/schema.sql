@@ -22,3 +22,11 @@ CREATE TABLE IF NOT EXISTS expense_action (
 
 CREATE INDEX IF NOT EXISTS idx_expense_owner_id ON expense(owner_name, id);
 CREATE INDEX IF NOT EXISTS idx_expense_status_id ON expense(status, id);
+
+CREATE TABLE IF NOT EXISTS expense_request (
+    actor VARCHAR(64) NOT NULL,
+    request_key VARCHAR(128) NOT NULL,
+    request_data TEXT NOT NULL,
+    response_data TEXT,
+    PRIMARY KEY(actor, request_key)
+);
