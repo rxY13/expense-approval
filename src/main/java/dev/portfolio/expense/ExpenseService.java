@@ -52,7 +52,7 @@ class ExpenseService {
         this.db = db;
     }
 
-    @Transactional
+    @Transactional(timeout = 5)
     public Expense create(Actor actor, BigDecimal amount, String description) {
         if (actor.approver()) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only employees create expense requests");
@@ -116,13 +116,16 @@ class ExpenseService {
             }, id);
     }
 
-    @Transactional
+    @Transactional(timeout = 5)
     public Expense apply(long id, Actor actor, Operation operation, long version, String comment) {
         boolean allowed = operation == Operation.SUBMIT ? !actor.approver() : actor.approver();
         if (!allowed) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Your role cannot perform this action");
         }
         var before = visibleExpense(id, actor);
+        if (actor.approver() && before.owner().equals(actor.username())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Cannot review your own expense");
+        }
         if (before.version() != version) {
             throw conflict("Version changed; reload before deciding again");
         }
@@ -135,7 +138,9 @@ class ExpenseService {
         int changed = db.update("""
             UPDATE expense SET status = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP
             WHERE id = ? AND status = ? AND version = ?
-            """, operation.to.name(), id, operation.from.name(), version);
+              AND ((? AND owner_name <> ?) OR (NOT ? AND owner_name = ?))
+            """, operation.to.name(), id, operation.from.name(), version,
+            actor.approver(), actor.username(), actor.approver(), actor.username());
         if (changed != 1) {
             throw conflict("Version changed; reload before deciding again");
         }

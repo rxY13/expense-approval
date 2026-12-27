@@ -34,7 +34,7 @@ import org.springframework.security.provisioning.InMemoryUserDetailsManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
-    "spring.datasource.url=jdbc:h2:mem:expense-tests;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000",
+    "spring.datasource.url=jdbc:h2:mem:expense-tests;DB_CLOSE_DELAY=-1",
     "expense.demo.alice-password=alice-test-only",
     "expense.demo.bob-password=bob-test-only",
     "expense.demo.manager-password=manager-test-only"
