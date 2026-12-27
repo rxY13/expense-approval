@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-import json, os, secrets, socket, subprocess, tempfile
+import json, os, secrets, socket, subprocess, sys, tempfile
 
 from demo import Client, JAR, USERS, launch
 from postgres_demo import launch_pair, SCHEMA, check, sql, snapshot, lock_submitted_row, wait_for_both_updates
@@ -15,8 +15,13 @@ def run(*command, **kwargs):
 @contextmanager
 def database(folder, port):
     data = str(folder / "db")
-    run("pg_ctl", "-D", data, "-l", str(folder / "pg.log"), "-w", "-t", "20",
-        "-o", f"-h 127.0.0.1 -p {port} -c unix_socket_directories='' -c jit=off", "start")
+    try:
+        run("pg_ctl", "-D", data, "-l", str(folder / "pg.log"), "-w", "-t", "20",
+            "-o", f"-h 127.0.0.1 -p {port} -c jit=off", "start")
+    except subprocess.CalledProcessError:
+        if (folder / "pg.log").exists():
+            print((folder / "pg.log").read_text(errors="replace")[-2000:])
+        raise
     try:
         yield
     finally:
@@ -35,6 +40,8 @@ def create_cluster(folder):
             "-E", "UTF8", "--auth=scram-sha-256", "--pwfile=" + f.name)
     finally:
         Path(f.name).unlink(missing_ok=True)
+    with (folder / "db" / "postgresql.conf").open("a", encoding="ascii") as conf:
+        conf.write("\nunix_socket_directories = ''\n")
     os.environ.update(PGHOST="127.0.0.1", PGHOSTADDR="127.0.0.1", PGPORT=str(port),
                       PGDATABASE="expenses", PGUSER="expense_test", PGCONNECT_TIMEOUT="5", PGCLIENTENCODING="UTF8",
                       PGPASSWORD=secrets.token_urlsafe(24))
@@ -121,6 +128,8 @@ def main():
             sql(f"CREATE SCHEMA {SCHEMA}")
             with launch_pair(folder, passwords, url, db_env) as (a, b):
                 stored = exercise(a,b,passwords)
+            subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "postgres_demo.py")],
+                           check=True, timeout=240)
         print("Both JVMs stopped; PostgreSQL stopped.")
         with database(folder, port):
             with launch(folder,passwords,"restart",jdbc_url=url+"_restart",db_env=db_env) as c:

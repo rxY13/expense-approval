@@ -114,6 +114,11 @@ def verify(first, second, passwords):
         check(snapshot(expense_id) == before, f"Denied {action} changed the expense or audit")
         print(f"Employee {action}=403, expense and audit unchanged.")
 
+    with lock_submitted_row(expense_id):
+        code, raw = manager_a.exchange(path + "/actions/approve", {"version": 1})
+        check(code in (409, 503) and json.loads(raw)["status"] == code, f"Lock timeout returned {code}: {raw[:180]!r}")
+    print(f"Lock timeout HTTP {code}")
+    check(snapshot(expense_id) == before, "Timed out decision changed persisted state")
     with ThreadPoolExecutor(max_workers=2) as pool:
         with lock_submitted_row(expense_id):
             approve = pool.submit(manager_a.exchange, path + "/actions/approve",
@@ -162,6 +167,17 @@ def main():
                 credentials["SPRING_DATASOURCE_HIKARI_TRANSACTIONISOLATION"] = "TRANSACTION_" + isolation
                 with launch_pair(folder, passwords, url, credentials) as (a, b):
                     verify(a, b, passwords)
+            plans = sql(f"""
+                BEGIN;
+                INSERT INTO {SCHEMA}.expense(owner_name, amount, description, status, version)
+                SELECT 'other', 1, 'fixture', 'DRAFT', 0 FROM generate_series(1,10000);
+                ANALYZE {SCHEMA}.expense;
+                EXPLAIN SELECT * FROM {SCHEMA}.expense WHERE owner_name='alice' AND id>0 ORDER BY id LIMIT 25;
+                EXPLAIN SELECT * FROM {SCHEMA}.expense WHERE status='APPROVED' AND id>0 ORDER BY id LIMIT 25;
+                ROLLBACK;
+            """)
+            check("idx_expense_owner_id" in plans and "idx_expense_status_id" in plans, plans)
+            print("Both pagination indexes used.")
     finally:
         sql(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
 

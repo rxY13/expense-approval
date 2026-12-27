@@ -38,22 +38,24 @@ java -jar target/expense-approval-0.1.0.jar
 
 请求体仅允许 [API 文档](API.md) 中列出的字段。金额允许十进制字符串或 JSON 数字。版本必须是非负 JSON 整数，描述和审批意见使用文本。重复字段、未知字段或附加的第二段 JSON 会返回 400。
 
-## 一张单据的三个版本
+## 首次提交的三个版本
 
 | 版本 | 状态 | 谁能推进 | 对应审计 |
 |---|---|---|---|
 | 0 | DRAFT 草稿 | 创建草稿的员工可提交 | CREATE |
 | 1 | SUBMITTED 待审 | 经理批准或填写理由驳回 | SUBMIT |
-| 2 | APPROVED 已批准或 REJECTED 已驳回 | 流程结束 | APPROVE 或 REJECT |
+| 2 | APPROVED 已批准或 REJECTED 已驳回 | 批准后结束，驳回后本人可修改 | APPROVE 或 REJECT |
 
-员工只能查看本人的单据。经理能查看已提交过的单据，不能代员工创建或提交。员工审批自己的单据返回 403，读取别人的单据返回 404。写操作同时要求认证、会话 Cookie 和 CSRF 令牌。
+员工只能查看本人的单据。经理能查看当前非草稿的单据，不能代员工创建或提交。员工审批自己的单据返回 403，读取别人的单据返回 404。写操作同时要求认证、会话 Cookie 和 CSRF 令牌。
 
 ## 为什么只会有一个决定
+
+本人可以撤回待审单，也可以修改草稿或已驳回的单据。每次操作都增加版本号并追加审计，详见 [API](API.md)。
 
 客户端把看到的版本发给服务。即使两个请求同时读到版本 1，数据库写入时还会检查一次旧状态与版本。
 
 ```sql
-UPDATE expense SET status = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP
+UPDATE expense SET status = ?, version = version + 1, updated_at = ?
 WHERE id = ? AND status = ? AND version = ?
 ```
 
@@ -76,7 +78,7 @@ WHERE id = ? AND status = ? AND version = ?
 | [SecurityConfig.java](src/main/java/dev/portfolio/expense/SecurityConfig.java) | 临时账号、本机绑定与写请求防护 |
 | [ExpenseService.java](src/main/java/dev/portfolio/expense/ExpenseService.java) | 权限、状态流转、条件更新与事务 |
 | [schema.sql](src/main/resources/schema.sql) | 两张表、金额约束和联合主键 |
-| [ExpenseApiTest.java](src/test/java/dev/portfolio/expense/ExpenseApiTest.java) | H2 的 21 个测试用例 |
+| [ExpenseApiTest.java](src/test/java/dev/portfolio/expense/ExpenseApiTest.java) | H2 的 HTTP 与事务测试 |
 | [postgres_demo.py](postgres_demo.py) | PostgreSQL 双进程演示及复验共用的辅助函数 |
 
 验证范围限本地演示。未开展多机容灾、性能压测、历史数据迁移或生产部署。仓库内提供了 [CI 配置](.github/workflows/ci.yml)。此处记录的是本地实测，远程状态请以仓库 Actions 页面为准。请勿提交运行数据库、临时口令或完整应用日志。

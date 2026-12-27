@@ -21,8 +21,18 @@ class DatabaseErrors {
         return ProblemDetail.forStatus(HttpStatus.SERVICE_UNAVAILABLE);
     }
 
-    @ExceptionHandler(DataAccessException.class)
-    ProblemDetail failed() {
+    @ExceptionHandler({DataAccessException.class, org.springframework.transaction.TransactionSystemException.class})
+    ProblemDetail failed(RuntimeException error) {
+        // Some drivers expose PostgreSQL lock timeouts as uncategorized SQL exceptions.
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.sql.SQLException sql) {
+                String state = sql.getSQLState();
+                if ("40001".equals(state) || "40P01".equals(state)) return conflict();
+                if ("55P03".equals(state) || "57014".equals(state) || "HYT00".equals(state)) {
+                    return unavailable();
+                }
+            }
+        }
         return ProblemDetail.forStatusAndDetail(HttpStatus.INTERNAL_SERVER_ERROR, "Database operation failed");
     }
 }
