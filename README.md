@@ -1,18 +1,44 @@
 # 报销审批 API
 
-当两个经理窗口同时对一张报销单点下“批准”和“驳回”，最后该记录哪一个决定？这个 Java 后端用数据库的条件更新选出唯一成功的请求，再把状态和审计放进同一事务。失败方收到 HTTP 409，可以重新查看单据。
+[![GitHub Actions](https://github.com/rxY13/expense-approval/actions/workflows/ci.yml/badge.svg?branch=fix%2Fgemini-audit-20261227&event=push)](https://github.com/rxY13/expense-approval/actions/workflows/ci.yml?query=branch%3Afix%2Fgemini-audit-20261227)
 
-Java 17 · Spring Boot 3.5.16 · Spring Security · JDBC · H2
+员工撤回报销单、修改金额再提交后，经理旧窗口里仍显示“待审”。服务用版本号识别这两次提交，让审批决定始终对应经理看到的那一版单据。
 
-**Windows 本地复验通过全部 28 项 H2 测试和重启演示。** 新增用例覆盖审批人自审、CSRF 会话归属、金额和文本边界、审计一致性、撤回与审批竞争、重新提交后的旧版本冲突以及并发幂等重试。此前的 [13 项业务复验](BUSINESS_REGRESSION.md) 和 [首轮 21 项测试](TEST_REPORT.md) 保留为历史记录。
+Java 17 · Spring Boot 3.5 · Spring Security · JDBC · H2 / PostgreSQL 17
 
-这是一个 AI 协作的实习练习项目，使用虚构账号和数据。应用仅监听本机。v2 是作品版本，Maven 构建版本仍为 `0.1.0`。
+[本地运行](#本地运行) · [API 实操](API.md) · [压测报告](docs/BENCHMARK.md) · [业务回归](BUSINESS_REGRESSION.md)
 
-[API 实操](API.md) · [实测报告与复现](TEST_REPORT.md) · [面试练习](INTERVIEW.md)
+## 状态与审计
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT : 创建
+    DRAFT --> DRAFT : 修订
+    DRAFT --> SUBMITTED : 提交
+    SUBMITTED --> DRAFT : 撤回
+    SUBMITTED --> APPROVED : 批准
+    SUBMITTED --> REJECTED : 驳回
+    REJECTED --> DRAFT : 修订
+```
+
+- **防止旧审批覆盖新内容。** 待审 v1 经撤回、修订、重提回到待审 v4，状态相同但版本已变。这类问题称为 ABA。更新同时匹配单号、原状态和版本，每次成功只推进一版。
+- **创建去重，变更留痕。** 同一员工用相同幂等键重试相同内容可拿回创建结果。变更和审计记录在同一事务中提交，日志写入失败时单据也回滚。
+
+## 本机实测
+
+Windows 11 · i7-12650H · JDK 21 · 两个 JVM · PostgreSQL 17.12 · 8 线程
+
+| 场景 | 样本 | 观测结果 |
+|---|---|---|
+| 同键创建 | 8 次 | 仅生成 1 张单，重复入单 0 |
+| 状态竞争与旧版重放 | 304 次，含 48 次专门的 ABA 验证 | 48 次专门重放均返回 409，旧版覆盖 0 |
+| 逐单查库 | 6 张单 | 金额、版本和状态全部一致，38/38 条审计匹配 |
+
+单次短测包含业务冲突，竞争胜者会影响请求总数。三种隔离级别下的批准与驳回竞争见[独立验证](#postgresql-验证状态)。构建后将 PostgreSQL 17 工具加入 PATH，执行 `python -X utf8 benchmark.py`。[查看完整口径与延迟分布](docs/BENCHMARK.md)。
+
+本项目使用 AI 辅助开发，面向本机演示，使用虚构账号与数据。Maven 构建版本为 `0.1.0`。
 
 ## 本地运行
-
-克隆仓库后，在含 `pom.xml` 的项目根目录执行构建和演示。
 
 下面的两条命令在含 `pom.xml` 的目录执行。准备完整 JDK 17、Maven 3.9+ 和 Python 3.9+。首次构建需联网下载 Maven 依赖。Python 演示只使用标准库。默认 H2 路径无需安装 PostgreSQL。
 
@@ -83,4 +109,4 @@ Windows 本地使用 JDK 21 和 PostgreSQL 17.12，按 [API 指南](API.md) 运�
 | [ExpenseApiTest.java](src/test/java/dev/portfolio/expense/ExpenseApiTest.java) | H2 的 HTTP 与事务测试 |
 | [postgres_demo.py](postgres_demo.py) | PostgreSQL 双进程演示及复验共用的辅助函数 |
 
-验证范围限本地演示。未开展多机容灾、性能压测、历史数据迁移或生产部署。仓库内提供了 [CI 配置](.github/workflows/ci.yml)。此处记录的是本地实测，远程状态请以仓库 Actions 页面为准。请勿提交运行数据库、临时口令或完整应用日志。
+验证范围限本地演示。未开展多机容灾、历史数据迁移或生产部署。仓库内提供了 [CI 配置](.github/workflows/ci.yml)。此处记录的是本地实测，远程状态请以仓库 Actions 页面为准。请勿提交运行数据库、临时口令或完整应用日志。
